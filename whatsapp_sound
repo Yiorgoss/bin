@@ -1,0 +1,152 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Usage: whatsapp_sound [on|off|toggle|status]
+ACTION="${1:-toggle}"
+
+case "$ACTION" in
+ on|off|toggle|status) ;;
+ *)
+   echo "Usage: $(basename "$0") [on|off|toggle|status]" >&2
+   exit 1
+   ;;
+esac
+
+WA_ACTION="$ACTION" osascript <<'APPLESCRIPT'
+set waAction to system attribute "WA_ACTION"
+
+if application "Google Chrome" is not running then
+ error "Google Chrome is not running."
+end if
+
+tell application "System Events"
+ set prevProc to name of first application process whose frontmost is true
+end tell
+
+set targetWinId to missing value
+set targetTabIdx to missing value
+set prevTabIdx to missing value
+
+tell application "Google Chrome"
+ repeat with w in windows
+   set tabIdx to 0
+   repeat with t in tabs of w
+     set tabIdx to tabIdx + 1
+     if (URL of t) contains "web.whatsapp.com" then
+       set targetWinId to id of w
+       set targetTabIdx to tabIdx
+       set prevTabIdx to active tab index of w
+       exit repeat
+     end if
+   end repeat
+   if targetWinId is not missing value then exit repeat
+ end repeat
+
+ if targetWinId is missing value then
+   error "No WhatsApp Web tab found in Google Chrome."
+ end if
+
+ set targetWin to first window whose id is targetWinId
+ set active tab index of targetWin to targetTabIdx
+ set index of targetWin to 1
+ activate
+end tell
+
+delay 0.2
+
+set resultMsg to ""
+tell application "System Events"
+ tell process "Google Chrome"
+   set tabMenuBarItem to menu bar item "Tab" of menu bar 1
+   click tabMenuBarItem
+   delay 0.1
+   set tabMenu to menu 1 of tabMenuBarItem
+
+   set muteItem to missing value
+   set unmuteItem to missing value
+   if exists menu item "Mute Site" of tabMenu then
+     set muteItem to menu item "Mute Site" of tabMenu
+   else if exists menu item "Mute Tab" of tabMenu then
+     set muteItem to menu item "Mute Tab" of tabMenu
+   end if
+
+   if exists menu item "Unmute Site" of tabMenu then
+     set unmuteItem to menu item "Unmute Site" of tabMenu
+   else if exists menu item "Unmute Tab" of tabMenu then
+     set unmuteItem to menu item "Unmute Tab" of tabMenu
+   end if
+
+   if muteItem is missing value and unmuteItem is missing value then
+     key code 53
+     error "Could not find Mute/Unmute item in Chrome's Tab menu."
+   end if
+
+   set isMuted to (unmuteItem is not missing value)
+   if not isMuted and muteItem is not missing value then
+     try
+       if (value of attribute "AXMenuItemMarkChar" of muteItem) is not missing value then
+         set isMuted to true
+         set unmuteItem to muteItem
+       end if
+     end try
+   end if
+
+   set didClick to false
+   if waAction is "status" then
+     if isMuted then
+       set resultMsg to "off (muted)"
+     else
+       set resultMsg to "on (unmuted)"
+     end if
+   else if waAction is "off" then
+     if not isMuted then
+       click muteItem
+       set didClick to true
+       set resultMsg to "WhatsApp sound turned off (muted)."
+     else
+       set resultMsg to "WhatsApp sound is already off (muted)."
+     end if
+   else if waAction is "on" then
+     if isMuted then
+       click unmuteItem
+       set didClick to true
+       set resultMsg to "WhatsApp sound turned on (unmuted)."
+     else
+       set resultMsg to "WhatsApp sound is already on (unmuted)."
+     end if
+   else if waAction is "toggle" then
+     if isMuted then
+       click unmuteItem
+       set didClick to true
+       set resultMsg to "WhatsApp sound turned on (unmuted)."
+     else
+       click muteItem
+       set didClick to true
+       set resultMsg to "WhatsApp sound turned off (muted)."
+     end if
+   else
+     key code 53
+     error "Unknown action: " & waAction
+   end if
+
+   if not didClick then
+     key code 53
+   end if
+ end tell
+end tell
+
+-- Restore previous tab and previous app
+tell application "Google Chrome"
+ set targetWin to first window whose id is targetWinId
+ if prevTabIdx is not missing value then
+   set active tab index of targetWin to prevTabIdx
+ end if
+end tell
+
+if prevProc is not "Google Chrome" then
+ tell application "System Events"
+   set frontmost of process prevProc to true
+ end tell
+end if
+
+return resultMsg

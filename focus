@@ -1,0 +1,194 @@
+#!/usr/bin/env bash
+   set -uo pipefail
+
+   # Usage: focus [minutes] [soundfile] | focus stop | focus status | focus -h|--help
+   DEFAULT_SOUND="$HOME/sounds/brown_noise.mp3"      # change to your file
+   DEFAULT_MINUTES=120
+
+   STATE_DIR="$HOME/.cache/focus"
+   PIDFILE="$STATE_DIR/focus.pid"
+   ENDFILE="$STATE_DIR/focus.end"
+   LOGFILE="$STATE_DIR/focus.log"
+   LOCKDIR="$STATE_DIR/focus.lock"
+   mkdir -p "$STATE_DIR"
+
+   SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
+
+   sound_pid=""
+   sleep_pid=""
+   stopped=0
+
+   usage() {
+     echo "Usage: $(basename "$0") [minutes] [soundfile] | stop | status | -h|--help"
+   }
+
+   is_running() {
+     local pid
+     [ -f "$PIDFILE" ] || return 1
+     pid="$(cat "$PIDFILE" 2>/dev/null || true)"
+     [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+     kill -0 "$pid" 2>/dev/null || return 1
+     ps -p "$pid" -o args= 2>/dev/null | grep -Fq "_run"
+   }
+
+   play_loop() {
+     local sound="$1"
+     local play_pid=""
+     trap '[ -n "$play_pid" ] && kill "$play_pid" 2>/dev/null; exit 0' INT TERM
+     while true; do
+       afplay "$sound" &
+       play_pid=$!
+       wait "$play_pid" || break
+     done
+   }
+
+   on_signal() {
+     stopped=1
+     exit 0
+   }
+
+   cleanup() {
+     trap - EXIT INT TERM
+     [ -n "$sound_pid" ] && kill "$sound_pid" 2>/dev/null || true
+     [ -n "$sleep_pid" ] && kill "$sleep_pid" 2>/dev/null || true
+     wait 2>/dev/null || true
+     shortcuts run "FocusOff" || true
+     whatsapp_sound on
+     if [ "$stopped" -eq 0 ] && [ -f /System/Library/Sounds/Hero.aiff ]; then
+       afplay /System/Library/Sounds/Hero.aiff || true
+     fi
+     rm -f "$PIDFILE" "$ENDFILE"
+     rmdir "$LOCKDIR" 2>/dev/null || true
+   }
+
+   run_session() {
+     local minutes=$((10#$1))
+     local sound="$2"
+     local seconds=$((minutes * 60))
+
+     sound_pid=""
+     sleep_pid=""
+     stopped=0
+
+     trap on_signal INT TERM
+     trap cleanup EXIT
+
+     echo "$$" > "$PIDFILE"
+     echo $(( $(date +%s) + seconds )) > "$ENDFILE"
+     echo "currently" $(date '%H:%M:%S')
+
+     [ -f /System/Library/Sounds/Glass.aiff ] && afplay /System/Library/Sounds/Glass.aiff || true
+     shortcuts run "FocusOn" || true
+     whatsapp_sound off 
+
+     play_loop "$sound" &
+     sound_pid=$!
+     sleep "$seconds" &
+     sleep_pid=$!
+     wait "$sleep_pid"
+   }
+
+   case "${1:-}" in
+     -h|--help)
+       usage
+       ;;
+     _run)
+       [ "$#" -eq 3 ] || { usage >&2; exit 1; }
+       run_session "$2" "$3"
+       ;;
+     stop)
+       if is_running; then
+         pid="$(cat "$PIDFILE")"
+         kill "$pid" 2>/dev/null || true
+         echo "Stopping focus session..."
+         for _ in 1 2 3 4 5 6 7 8 9 10; do
+           is_running || break
+           sleep 0.2
+         done
+         if is_running; then
+           echo "Session (PID $pid) is still stopping."
+         else
+           echo "Focus session stopped."
+         fi
+       else
+         echo "No focus session running."
+         rm -f "$PIDFILE" "$ENDFILE"
+         rmdir "$LOCKDIR" 2>/dev/null || true
+       fi
+       ;;
+     status)
+       now="$(date '+%H:%M:%S')"
+        if is_running; then
+          end="$(cat "$ENDFILE" 2>/dev/null || true)"
+          if [[ "$end" =~ ^[0-9]+$ ]]; then
+            remaining=$(( end - $(date +%s) ))
+            if [ "$remaining" -gt 0 ]; then
+             printf "[%s] Focus session running: %d:%02d remaining.\n" "$now" $((remaining / 60)) $((remaining % 60))
+            else
+             echo "[$now] Focus session running (wrapping up)."
+            fi
+          else
+           echo "[$now] Focus session starting..."
+          fi
+        else
+         echo "[$now] Not running."
+          rm -f "$PIDFILE" "$ENDFILE"
+          rmdir "$LOCKDIR" 2>/dev/null || true
+        fi
+       ;;
+     *)
+       MINUTES="$DEFAULT_MINUTES"
+       SOUND="$DEFAULT_SOUND"
+
+       if [ "$#" -gt 0 ] && [[ "$1" == -* ]]; then
+         echo "Unknown option: $1" >&2
+         usage >&2
+         exit 1
+       fi
+
+       if [ "$#" -gt 0 ] && [[ "$1" =~ ^[0-9]+$ ]]; then
+         MINUTES=$((10#$1))
+         if [ "$MINUTES" -le 0 ]; then
+           echo "Minutes must be greater than 0." >&2
+           exit 1
+         fi
+         shift
+       fi
+
+       if [ "$#" -gt 0 ]; then
+         if [[ "$1" == -* ]]; then
+           echo "Unknown option: $1" >&2
+           usage >&2
+           exit 1
+         fi
+         SOUND="$1"
+         shift
+       fi
+
+       if [ "$#" -gt 0 ]; then
+         usage >&2
+         exit 1
+       fi
+
+       if [ ! -f "$SOUND" ]; then
+         echo "Unknown command or sound file not found: $SOUND" >&2
+         exit 1
+       fi
+
+       if is_running; then
+         echo "Already running. Use '$(basename "$0") stop' first." >&2
+         exit 1
+       fi
+
+       # Clear stale lock if no session is running, then acquire atomically
+       rmdir "$LOCKDIR" 2>/dev/null || true
+       if ! mkdir "$LOCKDIR" 2>/dev/null; then
+         echo "Already starting or running. Use '$(basename "$0") stop' first." >&2
+         exit 1
+       fi
+
+       nohup "$SELF" _run "$MINUTES" "$SOUND" > "$LOGFILE" 2>&1 &
+       disown
+       echo "[$(date '+%H:%M:%S')] Focus session started for $MINUTES min. (Log: $LOGFILE)"
+       ;;
+   esac
