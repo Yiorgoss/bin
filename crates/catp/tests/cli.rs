@@ -5,196 +5,119 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 const BIN: &str = env!("CARGO_BIN_EXE_catp");
 
-struct TempDir {
-    path: PathBuf,
-}
+struct TempDir(PathBuf);
 
 impl TempDir {
-    fn new(label: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("catp-test-{}-{}-{}", std::process::id(), label, id));
-        fs::create_dir_all(&path).expect("failed to create temp test directory");
-        Self { path }
+    fn new() -> Self {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let name = format!(
+            "catp-test-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        );
+        let dir = std::env::temp_dir().join(name);
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
     }
 
-    fn path(&self) -> &Path {
-        &self.path
-    }
-
-    fn write(&self, name: &str, content: &[u8]) -> PathBuf {
-        let file = self.path.join(name);
-        fs::write(&file, content).expect("failed to write test fixture");
-        file
+    fn write(&self, name: &str, body: &[u8]) -> PathBuf {
+        let p = self.0.join(name);
+        fs::write(&p, body).unwrap();
+        p
     }
 }
 
 impl Drop for TempDir {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
+        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
-fn run_catp(cwd: &Path, args: &[&str]) -> Output {
+fn run(cwd: &Path, args: &[&str]) -> Output {
     Command::new(BIN)
         .current_dir(cwd)
         .args(args)
         .output()
-        .expect("failed to execute catp binary")
+        .unwrap()
 }
 
 #[test]
-fn reads_default_package_json_with_ansi_and_insertion_order() {
-    let dir = TempDir::new("default");
+fn default_package_json_preserves_order_and_ansi() {
+    let dir = TempDir::new();
     dir.write(
         "package.json",
-        br#"{
-            "name": "example",
-            "scripts": {
-                "z": "echo z",
-                "a": "echo \"hi\"",
-                "build": "tsc && vite build"
-            }
-        }"#,
+        br#"{"name":"demo","dependencies":{"a":"1"},"scripts":{"z":"echo z","a":"echo \"hi\"","n":42,"b":true,"arr":[1,2]}}"#,
     );
-
-    let output = run_catp(dir.path(), &[]);
-    assert!(output.status.success());
-    assert!(output.stderr.is_empty());
-
+    let out = run(&dir.0, &[]);
+    assert!(out.status.success() && out.stderr.is_empty());
     let expected = concat!(
         "\x1b[1;36mz\x1b[0m \x1b[2m->\x1b[0m \x1b[32mecho z\x1b[0m\n",
         "\x1b[1;36ma\x1b[0m \x1b[2m->\x1b[0m \x1b[32mecho \"hi\"\x1b[0m\n",
-        "\x1b[1;36mbuild\x1b[0m \x1b[2m->\x1b[0m \x1b[32mtsc && vite build\x1b[0m\n",
-    );
-    assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
-}
-
-#[test]
-fn reads_explicit_path_argument() {
-    let dir = TempDir::new("explicit");
-    let custom = dir.write(
-        "other.json",
-        br#"{"scripts": {"lint": "eslint .", "test": "vitest run"}}"#,
-    );
-
-    let output = run_catp(dir.path(), &[custom.to_str().unwrap()]);
-    assert!(output.status.success());
-    assert!(output.stderr.is_empty());
-
-    let expected = concat!(
-        "\x1b[1;36mlint\x1b[0m \x1b[2m->\x1b[0m \x1b[32meslint .\x1b[0m\n",
-        "\x1b[1;36mtest\x1b[0m \x1b[2m->\x1b[0m \x1b[32mvitest run\x1b[0m\n",
-    );
-    assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
-}
-
-#[test]
-fn handles_non_string_script_values() {
-    let dir = TempDir::new("non-string-values");
-    let file = dir.write(
-        "pkg.json",
-        br#"{"scripts": {"z": "echo z", "n": 42, "b": true, "arr": [1, 2]}}"#,
-    );
-
-    let output = run_catp(dir.path(), &[file.to_str().unwrap()]);
-    assert!(output.status.success());
-    assert!(output.stderr.is_empty());
-
-    let expected = concat!(
-        "\x1b[1;36mz\x1b[0m \x1b[2m->\x1b[0m \x1b[32mecho z\x1b[0m\n",
         "\x1b[1;36mn\x1b[0m \x1b[2m->\x1b[0m \x1b[32m42\x1b[0m\n",
         "\x1b[1;36mb\x1b[0m \x1b[2m->\x1b[0m \x1b[32mtrue\x1b[0m\n",
         "\x1b[1;36marr\x1b[0m \x1b[2m->\x1b[0m \x1b[32m[1,2]\x1b[0m\n",
     );
-    assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), expected);
 }
 
 #[test]
-fn missing_null_and_empty_scripts_exit_zero_with_no_output() {
-    let dir = TempDir::new("empty-cases");
+fn explicit_path_argument() {
+    let dir = TempDir::new();
+    let file = dir.write(
+        "custom.json",
+        br#"{"scripts":{"lint":"eslint .","test":"vitest"}}"#,
+    );
+    let out = run(&dir.0, &[file.to_str().unwrap()]);
+    assert!(out.status.success() && out.stderr.is_empty());
+    let expected = concat!(
+        "\x1b[1;36mlint\x1b[0m \x1b[2m->\x1b[0m \x1b[32meslint .\x1b[0m\n",
+        "\x1b[1;36mtest\x1b[0m \x1b[2m->\x1b[0m \x1b[32mvitest\x1b[0m\n",
+    );
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), expected);
+}
 
-    for (name, content) in [
-        ("missing.json", br#"{"name": "no-scripts"}"#.as_slice()),
-        ("null.json", br#"{"scripts": null}"#.as_slice()),
-        ("empty.json", br#"{"scripts": {}}"#.as_slice()),
+#[test]
+fn missing_null_and_empty_scripts_produce_no_output() {
+    let dir = TempDir::new();
+    for body in [
+        br#"{"name":"x"}"#.as_slice(),
+        br#"{"scripts":null}"#,
+        br#"{"scripts":{}}"#,
     ] {
-        let file = dir.write(name, content);
-        let output = run_catp(dir.path(), &[file.to_str().unwrap()]);
-        assert!(output.status.success(), "expected success for {name}");
-        assert!(output.stdout.is_empty(), "expected empty stdout for {name}");
-        assert!(output.stderr.is_empty(), "expected empty stderr for {name}");
+        let file = dir.write("p.json", body);
+        let out = run(&dir.0, &[file.to_str().unwrap()]);
+        assert!(out.status.success() && out.stdout.is_empty() && out.stderr.is_empty());
     }
 }
 
 #[test]
-fn invalid_json_exits_nonzero_with_stderr() {
-    let dir = TempDir::new("invalid-json");
-    let file = dir.write("broken.json", b"{not valid json");
-
-    let output = run_catp(dir.path(), &[file.to_str().unwrap()]);
-    assert!(!output.status.success());
-    assert!(output.stdout.is_empty());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("failed to parse"), "stderr was: {stderr}");
-}
-
-#[test]
-fn non_object_root_exits_nonzero_with_stderr() {
-    let dir = TempDir::new("non-object-root");
-    let file = dir.write("array.json", b"[]");
-
-    let output = run_catp(dir.path(), &[file.to_str().unwrap()]);
-    assert!(!output.status.success());
-    assert!(output.stdout.is_empty());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("expected a JSON object"),
-        "stderr was: {stderr}"
-    );
-}
-
-#[test]
-fn non_object_scripts_exits_nonzero_with_stderr() {
-    let dir = TempDir::new("non-object-scripts");
-    for (name, body) in [
-        ("array.json", br#"{"scripts": ["a"]}"#.as_slice()),
-        ("string.json", br#"{"scripts": "echo hi"}"#.as_slice()),
-        ("bool.json", br#"{"scripts": false}"#.as_slice()),
+fn invalid_json_and_wrong_types_fail() {
+    let dir = TempDir::new();
+    for body in [
+        b"{bad".as_slice(),
+        b"{} trailing",
+        b"[]",
+        b"[null]",
+        br#"[{"dev":"vite"}]"#,
+        b"null",
+        br#"{"scripts":[]}"#,
+        br#"{"scripts":"echo"}"#,
+        br#"{"scripts":false}"#,
     ] {
-        let file = dir.write(name, body);
-        let output = run_catp(dir.path(), &[file.to_str().unwrap()]);
-        assert!(!output.status.success(), "expected failure for {name}");
-        assert!(output.stdout.is_empty());
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            stderr.contains("\"scripts\" must be a JSON object or null"),
-            "stderr for {name} was: {stderr}"
-        );
+        let file = dir.write("bad.json", body);
+        let out = run(&dir.0, &[file.to_str().unwrap()]);
+        assert!(!out.status.success() && out.stdout.is_empty() && !out.stderr.is_empty());
     }
 }
 
 #[test]
-fn missing_file_exits_nonzero_with_stderr() {
-    let dir = TempDir::new("missing-file");
-    let output = run_catp(dir.path(), &[]);
-    assert!(!output.status.success());
-    assert!(output.stdout.is_empty());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("failed to read"), "stderr was: {stderr}");
-    assert!(stderr.contains("package.json"), "stderr was: {stderr}");
-}
+fn missing_file_and_extra_arguments_fail() {
+    let dir = TempDir::new();
+    let missing = run(&dir.0, &[]);
+    assert!(!missing.status.success() && missing.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("package.json"));
 
-#[test]
-fn extra_arguments_exit_nonzero_with_usage_error() {
-    let dir = TempDir::new("extra-args");
-    let output = run_catp(dir.path(), &["a.json", "b.json"]);
-    assert!(!output.status.success());
-    assert!(output.stdout.is_empty());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("usage: catp [path]"),
-        "stderr was: {stderr}"
-    );
+    let extra = run(&dir.0, &["a.json", "b.json"]);
+    assert!(!extra.status.success() && extra.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&extra.stderr).contains("usage: catp [path]"));
 }

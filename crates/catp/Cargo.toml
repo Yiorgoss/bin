@@ -4,4 +4,12 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-serde_json = { version = "1", features = ["preserve_order"] }
+serde = { version = "1", default-features = false }
+serde_json = { version = "1", features = ["raw_value"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
+opt-level = "z"
